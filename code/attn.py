@@ -156,7 +156,8 @@ class MultiHeadAttention(nn.Module):
                 value: torch.Tensor,
                 r_w_bias = None, r_r_bias = None,
                 mask: Optional[torch.Tensor] = None,
-                need_weights = True):
+                need_weights = True,
+                key_padding_mask: Optional[torch.Tensor] = None):
         """
         `query`, `key` and `value` are the tensors that store
         collection of *query*, *key* and *value* vectors.
@@ -164,6 +165,8 @@ class MultiHeadAttention(nn.Module):
         `mask` has shape `[seq_len, seq_len, batch_size]` and
         `mask[i, j, b]` indicates whether for batch `b`,
         query at position `i` has access to key-value at position `j`.
+        `key_padding_mask` has shape `[batch_size, seq_len]` where `True`
+        marks positions that should be ignored (masked out).
         """
 
         # `query`, `key` and `value`  have shape `[seq_len, batch_size, d_model]`
@@ -195,10 +198,16 @@ class MultiHeadAttention(nn.Module):
         # Apply mask
         if mask is not None:
             scores = scores.masked_fill(mask == 0, float('-inf'))
+        if key_padding_mask is not None:
+            # key_padding_mask: [batch_size, seq_len_k], True = masked out
+            kpm = key_padding_mask.to(dtype=torch.bool).transpose(0, 1).unsqueeze(0).unsqueeze(-1)
+            scores = scores.masked_fill(kpm, float('-inf'))
 
         # $softmax$ attention along the key sequence dimension
         # $\underset{seq}{softmax}\Bigg(\frac{Q K^\top}{\sqrt{d_k}}\Bigg)$
         attn = self.softmax(scores)
+        if key_padding_mask is not None:
+            attn = torch.nan_to_num(attn, nan=0.0)
 
 
         # Apply dropout
@@ -250,7 +259,7 @@ class RelativePartialMultiHeadAttention(MultiHeadAttention):
         r_head_k = r_head_k.view(k_len, self.nhead, self.d_k)
 
         w_head_q = self.query(query)
-        w_head_k = self.key(query)
+        w_head_k = self.key(key)
         #### compute attention score
         # print(w_head_q.shape, self.r_w_bias.shape)
         rw_head_q = w_head_q + r_w_bias                                         # qlen x bsz x n_head x d_head
@@ -319,7 +328,7 @@ class TransformerEncoder(Module):
         self.r_r_bias = nn.Parameter(torch.zeros(encoder_layer.nhead, encoder_layer.d_k), requires_grad=True)
 
 
-    def forward(self, src: Tensor, mask: Optional[Tensor] = None, src_key_padding_mask: Optional[Tensor] = None) -> Tensor:
+    def forward(self, src: Tensor, mask: Optional[Tensor] = None, src_key_padding_mask: Optional[Tensor] = None, need_weights: bool = False) -> Tensor:
         r"""Pass the input through the encoder layers in turn.
 
         Args:
@@ -364,9 +373,9 @@ class TransformerEncoder(Module):
 
         for mod in self.layers:
             if convert_to_nested:
-                output, attn = mod(output, self.r_w_bias, self.r_r_bias, src_mask=mask)
+                output, attn = mod(output, self.r_w_bias, self.r_r_bias, src_mask=mask, need_weights=need_weights)
             else:
-                output, attn = mod(output, self.r_w_bias, self.r_r_bias, src_mask=mask, src_key_padding_mask=src_key_padding_mask)
+                output, attn = mod(output, self.r_w_bias, self.r_r_bias, src_mask=mask, src_key_padding_mask=src_key_padding_mask, need_weights=need_weights)
 
             attn_list.append(attn)
 
@@ -500,7 +509,8 @@ class TransformerEncoderLayer(Module):
 
     def forward(self, src: Tensor,  r_w_bias, r_r_bias,
                 src_mask: Optional[Tensor] = None,
-                src_key_padding_mask: Optional[Tensor] = None) -> Tensor:
+                src_key_padding_mask: Optional[Tensor] = None,
+                need_weights: bool = False) -> Tensor:
         r"""Pass the input through the encoder layer.
 
         Args:
@@ -563,11 +573,12 @@ class TransformerEncoderLayer(Module):
                 )
         x = src
         if self.norm_first:
-            x = x + self._sa_block(self.norm1(x), r_w_bias, r_r_bias, src_mask, src_key_padding_mask)
+            sa, attn = self._sa_block(self.norm1(x), r_w_bias, r_r_bias, src_mask, src_key_padding_mask, need_weights=need_weights)
+            x = x + sa
             x = x + self._ff_block(self.norm2(x))
         else:
             # print('Checkpoint 3')
-            sa, attn = self._sa_block(x, r_w_bias, r_r_bias, src_mask, src_key_padding_mask)
+            sa, attn = self._sa_block(x, r_w_bias, r_r_bias, src_mask, src_key_padding_mask, need_weights=need_weights)
             x = self.norm1(x + sa)
             x = self.norm2(x + self._ff_block(x))
 
@@ -575,19 +586,19 @@ class TransformerEncoderLayer(Module):
 
     # self-attention block
     def _sa_block(self, x: Tensor, r_w_bias, r_r_bias,
-                  attn_mask: Optional[Tensor], key_padding_mask: Optional[Tensor]) -> Tensor:
-        # x, attn = self.self_attn(x, x, x, need_weights = True)
-        # x = torch.transpose(x, 0, 1)
-        # attn_mask = torch.ones((x.shape[0], 1, x.shape[1],x.shape[1]), device = x.device)
-        # # print(attn_mask.shape, x.shape)
-        # result = self.self_attn(x, attn_mask, return_att=True)
-        # x = result['hidden_states']
-        # attn = result['attention_probs']
-        # # print(x.shape, attn.shape)
-        # x = torch.transpose(x, 0, 1)
-
-        x, attn = self.self_attn(x, x, x, r_w_bias, r_r_bias, need_weights = True)
-
+                  attn_mask: Optional[Tensor], key_padding_mask: Optional[Tensor],
+                  need_weights: bool = False) -> Tensor:
+        if need_weights:
+            x, attn = self.self_attn(
+                x, x, x, r_w_bias, r_r_bias,
+                mask=attn_mask, key_padding_mask=key_padding_mask, need_weights=True,
+            )
+        else:
+            x = self.self_attn(
+                x, x, x, r_w_bias, r_r_bias,
+                mask=attn_mask, key_padding_mask=key_padding_mask, need_weights=False,
+            )
+            attn = None
 
         return self.dropout1(x), attn
 
